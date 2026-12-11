@@ -1,31 +1,26 @@
 import "server-only";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { getCortexUrl, getCortexManagementKey } from "@/lib/cortex";
 
 /**
- * Write-side Cortex client for promoting approved submissions into the
- * "Collective" collection. Uses the management key (`CORTEX_MANAGEMENT_API_KEY`)
- * exclusively — never the read-only chat key. Mirrors the ingest flow in
- * apps/hyperfy/harvest-hyperfy-docs.mjs (resolve-or-create collection + upload).
+ * Write-side Cortex v2 client for promoting wallet-submitted & admin-approved
+ * documents and URLs into the MOCA Library ("Collective"). Uses the dedicated
+ * `ingest`-role `CORTEX_MANAGEMENT_API_KEY` exclusively — never the read-only
+ * chat key or admin key.
  */
 
 const COLLECTIVE_NAME = process.env.CORTEX_COLLECTIVE_COLLECTION || "Collective";
 
-// Cortex enforces this; enforce it here too so we fail before the upload.
-export const MAX_SUBMISSION_BYTES = 50 * 1024 * 1024;
+export const MAX_SUBMISSION_BYTES = 20 * 1024 * 1024;
 export const ALLOWED_EXTENSIONS = [".pdf", ".txt", ".md", ".docx", ".xlsx"];
 
-// crawl4ai content filter for web imports — "fit" = readability extraction.
-const CRAWL_CONTENT_FILTER = "fit";
-// Soft client-side cap on how many pages a single URL submission crawls (the
-// submitted page + discovered same-host links). Keeps a community submission
-// bounded even against a large site; Cortex's own per-job cap still applies on
-// top. Set `CORTEX_CRAWL_MAX_URLS` to tune.
 const CRAWL_MAX_URLS = Math.max(
   1,
-  parseInt(process.env.CORTEX_CRAWL_MAX_URLS || "100", 10) || 100,
+  parseInt(process.env.CORTEX_CRAWL_MAX_URLS || "50", 10) || 50
 );
-
-let collectiveIdCache: string | null = null;
+const CRAWL_PAGE_TIMEOUT_MS = 15_000;
+const CRAWL_MAX_TOTAL_CHARS = 1_500_000;
 
 export function managementConfigured(): boolean {
   return !!(getCortexManagementKey() && getCortexUrl());
@@ -39,46 +34,73 @@ function call(path: string, init: RequestInit = {}): Promise<Response> {
   });
 }
 
-/** Resolve (or lazily create) the target collection id, cached per process. */
+function sanitizeFilename(raw: string): string {
+  return raw
+    .replace(/\\/g, "/")
+    .split("/")
+    .pop()!
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "submission.txt";
+}
+
+/** Kept for callers that expect a collection id; v2 prefixes logical source paths. */
 export async function resolveCollectiveId(): Promise<string> {
-  if (collectiveIdCache) return collectiveIdCache;
+  return COLLECTIVE_NAME;
+}
 
-  const listRes = await call("/api/collections");
-  if (!listRes.ok) {
-    throw new Error(`Cortex collections list failed (${listRes.status})`);
+async function pollIngestJob(jobId: string): Promise<{
+  evidenceCount: number;
+  processedFiles: number;
+}> {
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    const res = await call(`/v1/ingest/status?jobId=${encodeURIComponent(jobId)}`);
+    if (!res.ok) continue;
+    const data = (await res.json()) as {
+      job?: {
+        status?: string;
+        evidenceCount?: number;
+        processedFiles?: number;
+        errors?: unknown[];
+      };
+      status?: string;
+      evidenceCount?: number;
+      processedFiles?: number;
+      errors?: unknown[];
+    };
+    const job = data.job ?? data;
+    if (job.status === "completed") {
+      return {
+        evidenceCount: job.evidenceCount ?? 0,
+        processedFiles: job.processedFiles ?? 0,
+      };
+    }
+    if (job.status === "failed" || job.status === "cancelled") {
+      throw new Error(
+        `Cortex ingest ${job.status}: ${JSON.stringify(job.errors ?? []).slice(0, 200)}`
+      );
+    }
   }
-  const { collections } = (await listRes.json()) as {
-    collections: { id: string; name: string }[];
-  };
-  const hit = collections.find(
-    (c) => c.name.toLowerCase() === COLLECTIVE_NAME.toLowerCase(),
-  );
-  if (hit) {
-    collectiveIdCache = hit.id;
-    return hit.id;
-  }
+  // Still processing asynchronously on Cortex — return cleanly
+  return { evidenceCount: 0, processedFiles: 0 };
+}
 
-  const created = await call("/api/collections", {
+/** Fire-and-forget targeted Tier D enrichment for one newly ingested sourceUri. */
+function triggerScopedEnrich(sourceUri: string): void {
+  call("/v1/enrich", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      name: COLLECTIVE_NAME,
-      description:
-        "Community-submitted documents reviewed and approved into the MOCA Library.",
-    }),
+    body: JSON.stringify({ sourceUri }),
+  }).catch((err) => {
+    console.warn("[cortex-management] background enrich trigger failed:", err);
   });
-  if (!created.ok) {
-    throw new Error(`Cortex collection create failed (${created.status})`);
-  }
-  const col = (await created.json()) as { id: string };
-  collectiveIdCache = col.id;
-  return col.id;
 }
 
 /**
- * Upload a file into the Collective collection and start processing. Encodes the
- * submitter address into Cortex's free-text `source` field for provenance.
- * Returns the created Cortex document id.
+ * Upload an approved document into Cortex v2 under `Collective/<filename>`.
+ * Uses Cortex v2's zero-dep built-in parser (PDF, DOCX, MD, TXT, CSV, etc.),
+ * structural chunker (`chunk: true`), 2048-d embedding, and triggers scoped
+ * Tier D enrichment in the background.
  */
 export async function uploadToCollective(params: {
   bytes: ArrayBuffer;
@@ -86,46 +108,61 @@ export async function uploadToCollective(params: {
   contentType: string;
   submittedBy: string;
 }): Promise<string> {
-  const collectionId = await resolveCollectiveId();
-
-  const form = new FormData();
-  form.append(
-    "file",
-    new Blob([params.bytes], { type: params.contentType || "application/octet-stream" }),
-    params.filename,
-  );
-
-  const qs = new URLSearchParams({
-    collection_id: collectionId,
-    start_processing: "true",
-    source: `community:${params.submittedBy.toLowerCase()}`,
-  });
-
-  const res = await call(`/api/upload?${qs.toString()}`, {
-    method: "POST",
-    body: form,
-  });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    // 507 = Cortex free-disk guardrail (MIN_FREE_DISK_MB); 429 with a
-    // month-scale Retry-After = monthly unit quota (MAX_QUERIES_PER_MONTH).
-    if (res.status === 507) {
-      throw new Error(
-        "Cortex refused the upload: the instance is out of disk space. Free up storage on the Cortex host and approve again.",
-      );
-    }
-    if (res.status === 429) {
-      throw new Error(
-        `Cortex refused the upload: rate limit or monthly usage quota reached${detail ? ` — ${detail.slice(0, 200)}` : ""}. Approve again later.`,
-      );
-    }
+  if (params.bytes.byteLength > MAX_SUBMISSION_BYTES) {
     throw new Error(
-      `Cortex upload failed (${res.status})${detail ? `: ${detail.slice(0, 200)}` : ""}`,
+      `File exceeds the ${Math.round(MAX_SUBMISSION_BYTES / 1024 / 1024)} MB upload limit.`
     );
   }
-  const data = (await res.json()) as { document_id?: string };
-  if (!data.document_id) throw new Error("Cortex upload returned no document_id");
-  return data.document_id;
+
+  const safe = sanitizeFilename(params.filename);
+  const stamp = Date.now().toString(36);
+  const logicalName = `${COLLECTIVE_NAME}/${stamp}--${safe}`;
+  const isPlainText = /\.(md|markdown|txt)$/i.test(safe);
+
+  let fileEntry: { name: string; text?: string; contentBase64?: string };
+  if (isPlainText) {
+    const rawText = new TextDecoder("utf-8", { fatal: false }).decode(params.bytes).trim();
+    const header = [
+      `# ${safe}`,
+      "",
+      `> Collection: ${COLLECTIVE_NAME}`,
+      `> Source: community:${params.submittedBy.toLowerCase()}`,
+      `> Uploaded: ${new Date().toISOString()}`,
+      "",
+      "---",
+      "",
+    ].join("\n");
+    fileEntry = { name: logicalName, text: `${header}${rawText}` };
+  } else {
+    fileEntry = {
+      name: logicalName,
+      contentBase64: Buffer.from(params.bytes).toString("base64"),
+    };
+  }
+
+  const res = await call("/v1/ingest/batch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      chunk: true,
+      files: [fileEntry],
+    }),
+  });
+
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(
+      `Cortex ingest failed (${res.status})${detail ? `: ${detail.slice(0, 200)}` : ""}`
+    );
+  }
+
+  const data = (await res.json()) as { jobId?: string };
+  if (!data.jobId) throw new Error("Cortex ingest returned no jobId");
+
+  await pollIngestJob(data.jobId);
+  const sourceUri = `upload://${logicalName}`;
+  triggerScopedEnrich(sourceUri);
+  return sourceUri;
 }
 
 /** True for a well-formed http(s) URL. */
@@ -138,106 +175,136 @@ export function isHttpUrl(value: string): boolean {
   }
 }
 
-/** FastAPI errors are `{"detail": "..."}`; fall back to the raw body. */
-async function cortexDetail(res: Response): Promise<string> {
-  const raw = await res.text().catch(() => "");
-  try {
-    const j = JSON.parse(raw) as { detail?: unknown };
-    return typeof j.detail === "string" ? j.detail : raw;
-  } catch {
-    return raw;
+function isPrivateIp(ip: string): boolean {
+  const lower = ip.toLowerCase().replace(/^::ffff:/, "");
+  if (lower === "::1" || lower === "::" || lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd")) {
+    return true;
   }
+  const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(lower);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127)
+  );
 }
 
-/**
- * POST /api/web-import for a URL list, retrying once (truncated) if Cortex
- * rejects the batch for exceeding its per-job cap. Returns the async task id.
- */
-async function webImport(
-  urls: string[],
-  collectionId: string,
-  submittedBy?: string,
-): Promise<{ taskId: string; acceptedUrls: number }> {
-  const send = (list: string[]) =>
-    call("/api/web-import", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        urls: list,
-        collection_id: collectionId,
-        content_filter: CRAWL_CONTENT_FILTER,
-        // Attribute the crawl to the submitter (source: `crawl:<domain>
-        // community:<addr>`), mirroring uploadToCollective's provenance.
-        ...(submittedBy ? { submitted_by: submittedBy.toLowerCase() } : {}),
-      }),
-    });
+async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
+  const u = new URL(rawUrl);
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error("Only http(s) URLs are allowed");
+  }
+  const host = u.hostname.toLowerCase();
+  if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+    throw new Error("Private or loopback hosts are not allowed");
+  }
+  if (isIP(host)) {
+    if (isPrivateIp(host)) throw new Error("Private IP addresses are not allowed");
+    return u;
+  }
+  const records = await lookup(host, { all: true });
+  if (records.length === 0 || records.some((r) => isPrivateIp(r.address))) {
+    throw new Error("URL resolves to a private or unreachable address");
+  }
+  return u;
+}
 
-  let res = await send(urls);
-  if (res.status === 400) {
-    const detail = await cortexDetail(res);
-    // "Too many URLs (N); this plan allows M per job." — retry with the first M
-    // (the submitted page stays first, so it's always kept).
-    const m = detail.match(/allows\s+(\d+)\s+per job/i);
-    if (m) {
-      const cap = Math.max(1, parseInt(m[1], 10));
-      res = await send(urls.slice(0, cap));
-    } else {
-      throw new Error(
-        `Cortex rejected the web import${detail ? `: ${detail.slice(0, 200)}` : ""}.`,
-      );
+function htmlToMarkdown(html: string): { title: string; text: string; links: string[] } {
+  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  const title = (titleMatch?.[1] ?? "").replace(/\s+/g, " ").trim();
+
+  // Extract raw hrefs before stripping tags
+  const links: string[] = [];
+  const hrefRe = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
+  let m: RegExpExecArray | null;
+  while ((m = hrefRe.exec(html)) !== null) {
+    const href = (m[1] || m[2] || m[3] || "").trim();
+    if (href && !href.startsWith("#") && !/^(mailto:|tel:|javascript:)/i.test(href)) {
+      links.push(href);
     }
   }
 
-  if (!res.ok) {
-    const detail = await cortexDetail(res);
-    if (res.status === 404) {
-      throw new Error(
-        "Cortex web crawling is disabled on this instance (ENABLE_WEB_CRAWL). Enable it to approve URL submissions.",
-      );
-    }
-    if (res.status === 403) {
-      throw new Error(
-        `Cortex refused the import: ${detail.slice(0, 200) || "document or graph limit reached"}.`,
-      );
-    }
-    if (res.status === 429) {
-      throw new Error(
-        `Cortex refused the import: rate limit or monthly usage quota reached${detail ? ` — ${detail.slice(0, 200)}` : ""}. Approve again later.`,
-      );
-    }
-    if (res.status === 507) {
-      throw new Error(
-        "Cortex refused the import: the instance is out of disk space. Free up storage on the Cortex host and approve again.",
-      );
-    }
-    throw new Error(
-      `Cortex web import failed (${res.status})${detail ? `: ${detail.slice(0, 200)}` : ""}.`,
-    );
-  }
+  const cleaned = html
+    .replace(/<(script|style|noscript|svg|nav|footer|iframe)[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<(h[1-6])[^>]*>([\s\S]*?)<\/\1>/gi, (_, tag, inner) => {
+      const level = Number(tag.slice(1)) || 2;
+      return `\n\n${"#".repeat(Math.min(6, level))} ${inner.replace(/<[^>]+>/g, " ").trim()}\n\n`;
+    })
+    .replace(/<(p|div|section|article|li|br|tr)[^>]*>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 
-  const data = (await res.json()) as {
-    task_id?: string;
-    accepted_urls?: number;
-  };
-  if (!data.task_id) throw new Error("Cortex web import returned no task_id");
-  return { taskId: data.task_id, acceptedUrls: data.accepted_urls ?? urls.length };
+  return { title, text: cleaned, links };
+}
+
+async function fetchPageContent(rawUrl: string): Promise<{
+  url: string;
+  title: string;
+  text: string;
+  links: string[];
+} | null> {
+  const safeUrl = await assertSafePublicUrl(rawUrl);
+  const res = await fetch(safeUrl.toString(), {
+    headers: {
+      "User-Agent": "MOCA-Library-Crawler/2.0 (+https://museumofcryptoart.com)",
+      Accept: "text/html, text/plain, text/markdown;q=0.9, */*;q=0.1",
+    },
+    redirect: "follow",
+    signal: AbortSignal.timeout(CRAWL_PAGE_TIMEOUT_MS),
+  });
+  if (!res.ok) return null;
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  if (!ct.includes("text/") && !ct.includes("html") && !ct.includes("xml") && !ct.includes("json")) {
+    return null;
+  }
+  const raw = (await res.text()).slice(0, 500_000);
+  if (ct.includes("html")) {
+    const parsed = htmlToMarkdown(raw);
+    const resolvedLinks: string[] = [];
+    for (const href of parsed.links) {
+      try {
+        const abs = new URL(href, res.url || safeUrl.toString());
+        abs.hash = "";
+        if (abs.protocol === "http:" || abs.protocol === "https:") {
+          resolvedLinks.push(abs.toString());
+        }
+      } catch {
+        // ignore invalid href
+      }
+    }
+    return {
+      url: res.url || safeUrl.toString(),
+      title: parsed.title,
+      text: parsed.text,
+      links: resolvedLinks,
+    };
+  }
+  return { url: res.url || safeUrl.toString(), title: safeUrl.pathname, text: raw.trim(), links: [] };
 }
 
 /** How much of a submitted URL to ingest. */
 export type CrawlMode = "site" | "page";
 
 /**
- * Ingest a submitted URL into the Collective collection.
- *
- * - `"site"` (personal website): discover same-host links, then web-import the
- *   submitted page plus every discovered link — the whole site as one document.
- * - `"page"` (article / interview): import ONLY the submitted URL. No discovery,
- *   so a single article on a large third-party domain (a magazine, gallery, news
- *   outlet) never drags in ~100 unrelated pages.
- *
- * The URL analogue of `uploadToCollective`: hands the work to Cortex's async
- * crawl+ingest pipeline and returns the import task id (processing continues in
- * Cortex and is inspectable there).
+ * Ingest a submitted URL into MOCA's Cortex v2 Collective library.
+ * - `"page"` mode: fetches & extracts ONLY the submitted URL.
+ * - `"site"` mode: fetches the submitted URL + same-host linked pages (up to
+ *   `CRAWL_MAX_URLS`), combines them into a structured Markdown document,
+ *   ingests via `POST /v1/ingest/batch` (`chunk: true`), and triggers targeted
+ *   Tier D enrichment on Venice.
  */
 export async function crawlIntoCollective(params: {
   url: string;
@@ -247,61 +314,96 @@ export async function crawlIntoCollective(params: {
   if (!isHttpUrl(params.url)) {
     throw new Error("Submission is not a valid http(s) URL");
   }
-  // Legacy rows (submitted before crawl_mode existed) fall back to site-crawl,
-  // preserving prior behavior; new submissions always carry an explicit mode.
   const mode: CrawlMode = params.mode ?? "site";
-  const collectionId = await resolveCollectiveId();
+  const rootUrl = await assertSafePublicUrl(params.url);
 
-  // 1) In "site" mode, discover same-host links. A 502 (crawl service
-  //    unreachable) or 404 (feature disabled) is fatal — the import would fail
-  //    too — so surface it and leave the row pending for retry. Zero links is
-  //    fine (SPA / single page): we still import the submitted page below.
-  //    "page" mode skips discovery entirely — just the submitted URL.
-  let links: string[] = [];
+  const rootPage = await fetchPageContent(rootUrl.toString());
+  if (!rootPage || rootPage.text.length < 20) {
+    throw new Error("Could not extract readable text from the submitted URL.");
+  }
+
+  const pages: Array<{ url: string; title: string; text: string }> = [
+    { url: rootPage.url, title: rootPage.title, text: rootPage.text },
+  ];
+  let discovered = 0;
+
   if (mode === "site") {
-    const disc = await call("/api/web-import/discover", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: params.url }),
-    });
-    if (disc.ok) {
-      const data = (await disc.json()) as { links?: { url: string }[] };
-      links = (data.links || [])
-        .map((l) => l.url)
-        .filter((u): u is string => typeof u === "string" && isHttpUrl(u));
-    } else if (disc.status === 404) {
-      throw new Error(
-        "Cortex web crawling is disabled on this instance (ENABLE_WEB_CRAWL). Enable it to approve URL submissions.",
-      );
-    } else if (disc.status === 502) {
-      throw new Error(
-        "Cortex could not reach the crawl service to discover links. Check the crawl4ai service and approve again.",
-      );
-    } else {
-      const detail = await cortexDetail(disc);
-      throw new Error(
-        `Cortex link discovery failed (${disc.status})${detail ? `: ${detail.slice(0, 200)}` : ""}.`,
-      );
+    const seen = new Set<string>([rootUrl.toString(), rootPage.url]);
+    const candidates: string[] = [];
+    for (const link of rootPage.links) {
+      try {
+        const u = new URL(link);
+        if (
+          u.hostname === rootUrl.hostname &&
+          !seen.has(u.toString()) &&
+          !/\.(png|jpe?g|gif|webp|svg|ico|pdf|zip|mp4|mp3|woff2?|css|js)$/i.test(u.pathname)
+        ) {
+          seen.add(u.toString());
+          candidates.push(u.toString());
+        }
+      } catch {
+        // ignore
+      }
+    }
+    discovered = candidates.length;
+    const toFetch = candidates.slice(0, Math.max(0, CRAWL_MAX_URLS - 1));
+    let totalChars = rootPage.text.length;
+
+    const CONCURRENCY = 4;
+    for (let i = 0; i < toFetch.length && totalChars < CRAWL_MAX_TOTAL_CHARS; i += CONCURRENCY) {
+      const batch = toFetch.slice(i, i + CONCURRENCY);
+      const settled = await Promise.allSettled(batch.map((u) => fetchPageContent(u)));
+      for (const r of settled) {
+        if (r.status === "fulfilled" && r.value && r.value.text.length >= 40) {
+          pages.push({ url: r.value.url, title: r.value.title, text: r.value.text });
+          totalChars += r.value.text.length;
+          if (totalChars >= CRAWL_MAX_TOTAL_CHARS) break;
+        }
+      }
     }
   }
 
-  // 2) Import the submitted page first, then discovered links, deduped and
-  //    bounded by the soft client cap. Cortex's per-job cap is enforced (with a
-  //    truncating retry) inside webImport().
-  const seen = new Set<string>();
-  const urls: string[] = [];
-  for (const u of [params.url, ...links]) {
-    if (isHttpUrl(u) && !seen.has(u)) {
-      seen.add(u);
-      urls.push(u);
-      if (urls.length >= CRAWL_MAX_URLS) break;
-    }
-  }
+  const hostSlug = sanitizeFilename(rootUrl.hostname);
+  const stamp = Date.now().toString(36);
+  const logicalName = `${COLLECTIVE_NAME}/${hostSlug}--${stamp}.md`;
 
-  const { taskId, acceptedUrls } = await webImport(
-    urls,
-    collectionId,
-    params.submittedBy,
+  const sections = pages.map(
+    (p) => `## ${p.title || p.url}\n\n> URL: ${p.url}\n\n${p.text}`
   );
-  return { taskId, acceptedUrls, discovered: links.length };
+  const fullMarkdown = [
+    `# ${rootPage.title || rootUrl.hostname}`,
+    "",
+    `> Collection: ${COLLECTIVE_NAME}`,
+    `> Source: crawl:${rootUrl.hostname}${params.submittedBy ? ` community:${params.submittedBy.toLowerCase()}` : ""}`,
+    `> URL: ${rootUrl.toString()}`,
+    `> Pages: ${pages.length}`,
+    `> Extracted: ${new Date().toISOString().slice(0, 10)}`,
+    "",
+    "---",
+    "",
+    sections.join("\n\n---\n\n"),
+  ].join("\n");
+
+  const res = await call("/v1/ingest/batch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      chunk: true,
+      files: [{ name: logicalName, text: fullMarkdown }],
+    }),
+  });
+
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(
+      `Cortex web ingest failed (${res.status})${detail ? `: ${detail.slice(0, 200)}` : ""}`
+    );
+  }
+
+  const data = (await res.json()) as { jobId?: string };
+  if (!data.jobId) throw new Error("Cortex web ingest returned no jobId");
+
+  await pollIngestJob(data.jobId);
+  triggerScopedEnrich(`upload://${logicalName}`);
+  return { taskId: data.jobId, acceptedUrls: pages.length, discovered };
 }

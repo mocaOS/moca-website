@@ -1,34 +1,51 @@
 import "server-only";
 
-// The MOCA Library talks to a single Cortex backend with one read-only API key.
-// There is no per-user/per-group key minting — the Library is a public,
-// anonymous experience. Configure with CORTEX_API_URL + CORTEX_API_KEY.
+// The MOCA Library talks to a Cortex backend with least-privilege keys:
+// - CORTEX_API_KEY: single read-only key for public Library recall & document viewer
+// - CORTEX_MANAGEMENT_API_KEY: ingest-role key for approved community submissions
+// - CORTEX_ADMIN_API_KEY: admin-role key for per-holder Library API key CRUD
+// - CORTEX_CHAT_LLM_*: OpenAI-compatible chat synthesis model (e.g. Venice.ai)
 
-// Canonical backend URL. Deprecated aliases (NEXT_PUBLIC_API_URL,
-// LIBRARY_API_URL) are mirrored onto CORTEX_API_URL at boot in instrumentation.ts.
 export function getCortexUrl(): string {
-  return process.env.CORTEX_API_URL || "http://localhost:8000";
+  return (process.env.CORTEX_API_URL || "http://localhost:8787").replace(/\/+$/, "");
 }
 
-// The single read-only key injected as X-API-Key on every Cortex request.
-// Returns null when unset so callers can return a clean "not configured" 503.
 export function getCortexKey(): string | null {
-  return process.env.CORTEX_API_KEY || null;
+  return process.env.CORTEX_API_KEY?.trim() || null;
 }
 
-// A separate management (write-capable, `cortex_rw_`) key used ONLY server-side
-// to ingest approved community submissions into the "Collective" collection.
-// Kept distinct from the read-only chat key so a leak of one can't do the
-// other's job. Returns null when unset — approvals then report "not configured".
 export function getCortexManagementKey(): string | null {
-  return process.env.CORTEX_MANAGEMENT_API_KEY || null;
+  return process.env.CORTEX_MANAGEMENT_API_KEY?.trim() || null;
 }
 
-// An admin-permission Cortex key used ONLY to mint/revoke the per-holder
-// read-only "Library API keys" (see lib/library/holder-keys.ts). Key CRUD needs
-// the `admin` permission, which the write-only management key above doesn't
-// carry — keep them separate so the submission-ingest key can't mint keys.
-// Returns null when unset — holder keys then report "not configured".
 export function getCortexAdminKey(): string | null {
-  return process.env.CORTEX_ADMIN_API_KEY || null;
+  return process.env.CORTEX_ADMIN_API_KEY?.trim() || null;
+}
+
+export interface ChatLlmConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  isVenice: boolean;
+}
+
+export function getChatLlmConfig(): ChatLlmConfig | null {
+  const apiKey =
+    process.env.CORTEX_CHAT_LLM_API_KEY?.trim() ||
+    process.env.VENICE_API_KEY?.trim() ||
+    null;
+  if (!apiKey) return null;
+  const baseUrl = (
+    process.env.CORTEX_CHAT_LLM_BASE_URL?.trim() ||
+    "https://api.venice.ai/api/v1"
+  ).replace(/\/+$/, "");
+  const model =
+    process.env.CORTEX_CHAT_LLM_MODEL?.trim() ||
+    "deepseek-v4-1-flash-1017-uncensored";
+  return {
+    baseUrl,
+    apiKey,
+    model,
+    isVenice: /(?:^|\/\/|\.)venice\.ai(?:\/|:|$)/i.test(baseUrl),
+  };
 }

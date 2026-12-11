@@ -5,22 +5,12 @@ import { getHoldings } from "@/lib/web3/holdings";
 import { isEligibleToSubmit } from "@/lib/web3/eligibility";
 
 /**
- * Per-holder read-only Cortex API keys ("Library API keys").
+ * Per-holder read-only Cortex v2 API keys ("Library API keys").
  *
- * Wallets that pass the holdings gate (≥100 $MOCA, or ≥1 Art DeCC0 / MOCA ROOM
- * — the `isEligibleToSubmit` rule in web3/eligibility.ts) can mint one
- * personal read-only key for the Library's Cortex backend from the account
- * sidebar.
- *
- * There is no database: Cortex's own key store IS the registry. Every key we
- * issue is named `moca-holder:0x<address>` (lowercase), so listing keys via the
- * admin API and filtering on that prefix yields every connected account —
- * that's what the periodic sweep (`recheckAllHolderKeys`) walks to disable keys
- * whose wallet no longer holds enough, and to re-enable them when it does again.
- *
- * All calls run through CORTEX_ADMIN_API_KEY (key CRUD needs the `admin`
- * permission). One key per address: issuing deletes any previous keys for that
- * address before creating the new one, which is also how "rotate" works.
+ * Wallets that pass the holdings gate (≥100 $MOCA, or ≥1 Art DeCC0 / MOCA ROOM)
+ * can mint one personal read-only key for MOCA's Cortex backend from the account
+ * sidebar. Cortex v2's `/v1/keys` store IS the registry: every key is named
+ * `moca-holder:0x<address>` (lowercase).
  */
 
 export const HOLDER_KEY_PREFIX = "moca-holder:";
@@ -39,112 +29,125 @@ function call(path: string, init: RequestInit = {}): Promise<Response> {
   });
 }
 
-// Cortex /api/admin/api-keys list entry (snake_case, per the Cortex API).
+// Cortex v2 `/v1/keys` record (camelCase, with snake_case fallbacks).
 interface CortexKeyRow {
   id: string;
   name: string;
+  keyPrefix?: string | null;
   key_prefix?: string | null;
-  permissions?: string[];
+  role?: string;
+  isActive?: boolean;
   is_active?: boolean;
-  last_used_at?: string | null;
-  created_at?: string | null;
+  lastUsedAt?: number | string | null;
+  last_used_at?: number | string | null;
+  createdAt?: number | string | null;
+  created_at?: number | string | null;
 }
 
-/** A holder key as exposed to the museum app (address parsed from the name). */
 export interface HolderKey {
   id: string;
   /** Lowercased wallet address the key was issued to. */
   address: string;
-  /** Masked prefix for display, e.g. "cortex_user_abc...". */
+  /** Masked prefix for display, e.g. "cortex_ro_abc...". */
   keyPrefix: string | null;
   isActive: boolean;
   createdAt: string | null;
   lastUsedAt: string | null;
 }
 
+function toIsoDate(value: number | string | null | undefined): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") {
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  return String(value);
+}
+
 function toHolderKey(row: CortexKeyRow): HolderKey | null {
   if (!row.name?.startsWith(HOLDER_KEY_PREFIX)) return null;
   const address = row.name.slice(HOLDER_KEY_PREFIX.length).toLowerCase();
   if (!ADDRESS_RE.test(address)) return null;
+  const activeVal = row.isActive ?? row.is_active;
   return {
     id: row.id,
     address,
-    keyPrefix: row.key_prefix ?? null,
-    isActive: row.is_active !== false,
-    createdAt: row.created_at ?? null,
-    lastUsedAt: row.last_used_at ?? null,
+    keyPrefix: row.keyPrefix ?? row.key_prefix ?? null,
+    isActive: activeVal !== false,
+    createdAt: toIsoDate(row.createdAt ?? row.created_at),
+    lastUsedAt: toIsoDate(row.lastUsedAt ?? row.last_used_at),
   };
 }
 
-/** Every holder key currently registered in Cortex (the whole registry). */
+/** Every holder key currently registered in Cortex v2 (including inactive/revoked). */
 export async function listHolderKeys(): Promise<HolderKey[]> {
-  const res = await call("/api/admin/api-keys");
+  const res = await call("/v1/keys?includeRevoked=true");
   if (!res.ok) {
     throw new Error(`Cortex key list failed (${res.status})`);
   }
-  // Deployed Cortex returns a bare array; the docs show {keys: [...]}. Accept both.
   const json = (await res.json()) as CortexKeyRow[] | { keys?: CortexKeyRow[] };
   const rows = Array.isArray(json) ? json : (json.keys ?? []);
   return rows.map(toHolderKey).filter((k): k is HolderKey => k !== null);
 }
 
-/** The key issued to one wallet, or null. */
+/** The active (or most recent) key issued to one wallet, or null. */
 export async function getHolderKey(address: string): Promise<HolderKey | null> {
   const addr = address.toLowerCase();
-  const keys = await listHolderKeys();
-  return keys.find((k) => k.address === addr) ?? null;
+  const keys = (await listHolderKeys()).filter((k) => k.address === addr);
+  return keys.find((k) => k.isActive) ?? keys[0] ?? null;
 }
 
 /**
  * Issue (or rotate) the read-only key for a wallet. Any existing keys for the
- * address are DELETED first — the old secret stops working immediately — then a
- * fresh `read`-permission key is created. Returns the full secret, which Cortex
- * only ever reveals at creation time. Eligibility is the CALLER's job (the API
- * route re-checks holdings before invoking this).
+ * address are deleted first so the old secret stops working immediately, then a
+ * fresh `read`-role key is minted via `POST /v1/keys`.
  */
 export async function issueHolderKey(address: string): Promise<{
   key: string;
   holder: HolderKey;
 }> {
-  const addr = getAddress(address).toLowerCase(); // throws on malformed input
+  const addr = getAddress(address).toLowerCase();
   const name = `${HOLDER_KEY_PREFIX}${addr}`;
 
-  // Rotate = delete every previous key for this address (dedupes any
-  // same-name strays from a lost race too).
   const existing = (await listHolderKeys()).filter((k) => k.address === addr);
   for (const key of existing) {
-    const res = await call(`/api/admin/api-keys/${key.id}`, { method: "DELETE" });
-    // 404 = already gone (concurrent rotate) — fine. Anything else is fatal:
-    // never leave two live secrets for one wallet.
+    const res = await call(`/v1/keys/${encodeURIComponent(key.id)}`, {
+      method: "DELETE",
+    });
     if (!res.ok && res.status !== 404) {
       throw new Error(`Cortex key delete failed (${res.status})`);
     }
   }
 
-  const created = await call("/api/admin/api-keys", {
+  const created = await call("/v1/keys", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name, permissions: ["read"] }),
+    body: JSON.stringify({ name, role: "read" }),
   });
   if (!created.ok) {
     throw new Error(`Cortex key create failed (${created.status})`);
   }
-  const row = (await created.json()) as CortexKeyRow & { key: string };
-  const holder = toHolderKey(row);
-  if (!row.key || !holder) {
+  const payload = (await created.json()) as {
+    key?: string;
+    record?: CortexKeyRow;
+  } & CortexKeyRow;
+  const record = payload.record ?? payload;
+  const holder = toHolderKey(record);
+  if (!payload.key || !holder) {
     throw new Error("Cortex returned an unexpected key shape");
   }
-  return { key: row.key, holder };
+  return { key: payload.key, holder };
 }
 
 async function setKeyActive(id: string, active: boolean): Promise<void> {
-  const res = await call(
-    `/api/admin/api-keys/${id}/${active ? "activate" : "revoke"}`,
-    { method: "POST" },
-  );
+  const res = await call(`/v1/keys/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ isActive: active }),
+  });
   if (!res.ok) {
     throw new Error(
-      `Cortex key ${active ? "activate" : "revoke"} failed (${res.status})`,
+      `Cortex key ${active ? "activate" : "revoke"} failed (${res.status})`
     );
   }
 }
@@ -154,20 +157,12 @@ export interface RecheckSummary {
   revoked: number;
   reactivated: number;
   unchanged: number;
-  /** Wallets whose holdings couldn't be read this run (left untouched). */
   skipped: number;
 }
 
 /**
- * The holdings sweep behind the cron: walk every issued holder key, re-read the
- * wallet's on-chain holdings, and revoke keys whose wallet dropped below the
- * gate / reactivate keys whose wallet qualifies again.
- *
- * Fail-safe by design: a wallet whose holdings READ throws is skipped, never
- * revoked — an RPC/Moralis outage must not mass-disable members. (getHoldings
- * fails soft per source, so a total outage can still read as "holds nothing";
- * the auto-reactivate on the next healthy sweep is the recovery for that.)
- * Wallets are checked a few at a time to stay gentle on Moralis quota.
+ * Holdings sweep behind the cron: walk every issued holder key, re-read the
+ * wallet's on-chain holdings, and deactivate/reactivate keys via `PATCH /v1/keys/:id`.
  */
 export async function recheckAllHolderKeys(): Promise<RecheckSummary> {
   const keys = await listHolderKeys();
@@ -194,7 +189,7 @@ export async function recheckAllHolderKeys(): Promise<RecheckSummary> {
           if (!eligible && key.isActive) {
             await setKeyActive(key.id, false);
             summary.revoked += 1;
-            console.log(`[holder-keys] revoked key for ${key.address} (below holdings gate)`);
+            console.log(`[holder-keys] deactivated key for ${key.address} (below holdings gate)`);
           } else if (eligible && !key.isActive) {
             await setKeyActive(key.id, true);
             summary.reactivated += 1;
@@ -206,10 +201,10 @@ export async function recheckAllHolderKeys(): Promise<RecheckSummary> {
           summary.skipped += 1;
           console.warn(
             `[holder-keys] could not update key for ${key.address}:`,
-            err instanceof Error ? err.message : err,
+            err instanceof Error ? err.message : err
           );
         }
-      }),
+      })
     );
   }
 
