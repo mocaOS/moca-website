@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile
     environment:
       # Cortex (MOCA Library) — least-privilege read-only key + chat synthesis LLM
-      CORTEX_API_URL: ${CORTEX_API_URL:-https://moca-v2.cortex.eco}
+      CORTEX_API_URL: ${CORTEX_API_URL:-https://moca.cortex.eco}
       CORTEX_API_KEY: ${CORTEX_API_KEY}
       CORTEX_CHAT_LLM_BASE_URL: ${CORTEX_CHAT_LLM_BASE_URL:-https://api.venice.ai/api/v1}
       CORTEX_CHAT_LLM_API_KEY: ${CORTEX_CHAT_LLM_API_KEY}
