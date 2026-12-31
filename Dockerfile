@@ -27,6 +27,10 @@ ENV NODE_ENV=production
 ENV PORT=3331
 ENV HOSTNAME=0.0.0.0
 
+# Coolify's Dockerfile healthcheck probes the container with curl (falling back
+# to busybox wget, which can't reach an IPv4-only listener via `localhost`).
+RUN apk add --no-cache curl
+
 RUN addgroup --system --gid 1001 nodejs && \
     adduser --system --uid 1001 nextjs
 
