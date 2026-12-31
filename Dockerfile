@@ -10,9 +10,13 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
-# No build-time env vars: branding (accent, logo, title, locale) and Cortex
-# config (CORTEX_API_URL, CORTEX_API_KEY) are read at runtime from the
-# container environment. See src/lib/settings.ts.
+# NEXT_PUBLIC_* vars are inlined by Next at build time; accept them as build
+# args so Coolify can pass them from the application env. Everything else
+# (branding, Cortex config) is read at runtime from the container environment.
+ARG NEXT_PUBLIC_SITE_URL=https://museumofcryptoart.com
+ARG NEXT_PUBLIC_REOWN_PROJECT_ID=
+ENV NEXT_PUBLIC_SITE_URL=$NEXT_PUBLIC_SITE_URL
+ENV NEXT_PUBLIC_REOWN_PROJECT_ID=$NEXT_PUBLIC_REOWN_PROJECT_ID
 RUN npm run build
 
 # --- Stage 3: Production runner ---

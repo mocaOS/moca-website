@@ -63,7 +63,13 @@ export default async function RoomsPage() {
         </Link>
       </header>
 
-      <RoomsBrowser rooms={views} />
+      {views.length === 0 ? (
+        <p className="text-sm" style={{ color: "var(--fg3)" }}>
+          Room data is temporarily unavailable — please check back soon.
+        </p>
+      ) : (
+        <RoomsBrowser rooms={views} />
+      )}
     </div>
   );
 }

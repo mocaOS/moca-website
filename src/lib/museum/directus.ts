@@ -87,8 +87,36 @@ function getDirectusUrl(): string {
   return process.env.DIRECTUS_URL || "https://api.moca.qwellco.de";
 }
 
+// The CMS is an external dependency and can be unreachable (outage / network
+// block). Bound every request so pages fail soft quickly instead of hanging on
+// Node's default (unbounded) connect timeout.
+const DIRECTUS_TIMEOUT_MS = Number(process.env.DIRECTUS_TIMEOUT_MS) || 3000;
+
+const directusFetch: typeof fetch = (input, init) =>
+  fetch(input, {
+    ...init,
+    signal: init?.signal ?? AbortSignal.timeout(DIRECTUS_TIMEOUT_MS),
+  });
+
+/** True when a Directus call failed because the host is unreachable/timed out
+ *  (as opposed to an API error like an unknown field), so schema-fallback
+ *  retries don't multiply the outage wait. */
+function isUnreachable(err: unknown): boolean {
+  if (err instanceof TypeError) return true;
+  if (err instanceof Error) {
+    return (
+      err.name === "AbortError" ||
+      err.name === "TimeoutError" ||
+      /fetch failed|timeout|aborted/i.test(err.message)
+    );
+  }
+  return false;
+}
+
 function client() {
-  return createDirectus<Schema>(getDirectusUrl()).with(rest());
+  return createDirectus<Schema>(getDirectusUrl(), {
+    globals: { fetch: directusFetch },
+  }).with(rest());
 }
 
 /** On-the-fly image transform options for the Directus assets endpoint. */
@@ -125,7 +153,7 @@ export const DEFAULT_COLLECTION_SLUG = "the-genesis-collection";
 export const NFTS_PER_PAGE = 24;
 
 /** Top-level (parent) published collections — for galleries index + nav. */
-export const listTopCollections = unstable_cache(
+const getTopCollections = unstable_cache(
   async (): Promise<Collection[]> => {
     const rows = await client().request(
       readItems("collections", {
@@ -154,32 +182,49 @@ export const listTopCollections = unstable_cache(
   { revalidate: REVALIDATE_SECONDS, tags: [ CACHE_TAG ] },
 );
 
+export async function listTopCollections(): Promise<Collection[]> {
+  try {
+    return await getTopCollections();
+  } catch {
+    // CMS unreachable — render the static site with an empty collection list.
+    return [];
+  }
+}
+
 /** A single published collection by slug, with its child collections. */
+const getCollectionCached = unstable_cache(
+  async (slug: string): Promise<Collection | null> => {
+    const rows = await client().request(
+      readItems("collections", {
+        fields: [
+          "id",
+          "name",
+          "title",
+          "description",
+          "essay",
+          "slug",
+          { child_collections: [ "id", "name", "slug" ] },
+        ],
+        filter: {
+          _and: [ { status: { _eq: "published" } }, { slug: { _eq: slug } } ],
+        },
+        limit: 1,
+      }),
+    );
+    return ((rows as unknown as Collection[])[0]) ?? null;
+  },
+  [ "museum:collection" ],
+  { revalidate: REVALIDATE_SECONDS, tags: [ CACHE_TAG ] },
+);
+
 export const getCollection = cache(
-  unstable_cache(
-    async (slug: string): Promise<Collection | null> => {
-      const rows = await client().request(
-        readItems("collections", {
-          fields: [
-            "id",
-            "name",
-            "title",
-            "description",
-            "essay",
-            "slug",
-            { child_collections: [ "id", "name", "slug" ] },
-          ],
-          filter: {
-            _and: [ { status: { _eq: "published" } }, { slug: { _eq: slug } } ],
-          },
-          limit: 1,
-        }),
-      );
-      return ((rows as unknown as Collection[])[0]) ?? null;
-    },
-    [ "museum:collection" ],
-    { revalidate: REVALIDATE_SECONDS, tags: [ CACHE_TAG ] },
-  ),
+  async (slug: string): Promise<Collection | null> => {
+    try {
+      return await getCollectionCached(slug);
+    } catch {
+      return null;
+    }
+  },
 );
 
 function nftFilter(slugs: string[], search?: string) {
@@ -199,7 +244,7 @@ function nftFilter(slugs: string[], search?: string) {
   return { _and: base };
 }
 
-export const countNfts = unstable_cache(
+const countNftsCached = unstable_cache(
   async (slugs: string[], search?: string): Promise<number> => {
     const res = await client().request(
       aggregate("nfts", {
@@ -214,7 +259,15 @@ export const countNfts = unstable_cache(
   { revalidate: REVALIDATE_SECONDS, tags: [ CACHE_TAG ] },
 );
 
-export const listNfts = unstable_cache(
+export async function countNfts(slugs: string[], search?: string): Promise<number> {
+  try {
+    return await countNftsCached(slugs, search);
+  } catch {
+    return 0;
+  }
+}
+
+const getNftsCached = unstable_cache(
   async (opts: {
     slugs: string[];
     page?: number;
@@ -247,7 +300,8 @@ export const listNfts = unstable_cache(
       // image_file (cache-nft-stills.ts) is created by the migration's first
       // --write run — fall back gracefully on instances that predate it.
       rows = await fetchNfts([ "image_file" ]);
-    } catch {
+    } catch (err) {
+      if (isUnreachable(err)) throw err;
       rows = await fetchNfts([]);
     }
     return rows as unknown as Nft[];
@@ -255,6 +309,19 @@ export const listNfts = unstable_cache(
   [ "museum:list-nfts" ],
   { revalidate: REVALIDATE_SECONDS, tags: [ CACHE_TAG ] },
 );
+
+export async function listNfts(opts: {
+  slugs: string[];
+  page?: number;
+  search?: string;
+  limit?: number;
+}): Promise<Nft[]> {
+  try {
+    return await getNftsCached(opts);
+  } catch {
+    return [];
+  }
+}
 
 /** A batch of candidate pieces (with media) for a collection cover/shuffle. */
 export async function listCollectionPreviews(
@@ -269,7 +336,7 @@ export async function listCollectionPreviews(
 }
 
 /** Published rooms (immersive exhibitions). */
-export const listRooms = unstable_cache(
+const getRoomsCached = unstable_cache(
   async (): Promise<Room[]> => {
     const ROOM_FIELDS = [
       "id",
@@ -296,10 +363,12 @@ export const listRooms = unstable_cache(
     let rows;
     try {
       rows = await fetchRooms([ "model_optimized", "slot_data" ]);
-    } catch {
+    } catch (err) {
+      if (isUnreachable(err)) throw err;
       try {
         rows = await fetchRooms([ "model_optimized" ]);
-      } catch {
+      } catch (err2) {
+        if (isUnreachable(err2)) throw err2;
         rows = await fetchRooms([]);
       }
     }
@@ -308,3 +377,11 @@ export const listRooms = unstable_cache(
   [ "museum:rooms" ],
   { revalidate: REVALIDATE_SECONDS, tags: [ CACHE_TAG ] },
 );
+
+export async function listRooms(): Promise<Room[]> {
+  try {
+    return await getRoomsCached();
+  } catch {
+    return [];
+  }
+}

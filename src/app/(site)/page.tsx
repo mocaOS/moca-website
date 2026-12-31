@@ -47,7 +47,12 @@ const PRODUCTS = [
 ];
 
 export default async function HomePage() {
-  const collections = await listTopCollections();
+  // Fetch both catalogs concurrently so an unreachable CMS only costs one
+  // timeout window on the home page.
+  const [collections, rooms] = await Promise.all([
+    listTopCollections(),
+    listRooms(),
+  ]);
   // The featured rail is a horizontal slider, so it can hold more than the
   // old 2×3 grid did.
   const featured = collections.slice(0, 12);
@@ -55,7 +60,6 @@ export default async function HomePage() {
   // ROOMs card cover: first room in the catalog that has a poster still.
   let roomsImage: string | null = null;
   try {
-    const rooms = await listRooms();
     const cover = rooms.find((r) => r.image);
     if (cover?.image) {
       roomsImage = assetUrl(cover.image, { width: 1200, quality: 80, format: "webp" });

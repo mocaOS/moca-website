@@ -48,17 +48,23 @@ export default async function CollectionsPage() {
         </p>
       </header>
 
-      <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-        {collections.map((c, i) => (
-          <CollectionCard
-            key={c.id}
-            href={`/collections/${c.slug}`}
-            title={c.title || c.name}
-            description={c.description}
-            previews={previewSets[i]}
-          />
-        ))}
-      </div>
+      {collections.length === 0 ? (
+        <p className="text-sm" style={{ color: "var(--fg3)" }}>
+          Collection data is temporarily unavailable — please check back soon.
+        </p>
+      ) : (
+        <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+          {collections.map((c, i) => (
+            <CollectionCard
+              key={c.id}
+              href={`/collections/${c.slug}`}
+              title={c.title || c.name}
+              description={c.description}
+              previews={previewSets[i]}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
