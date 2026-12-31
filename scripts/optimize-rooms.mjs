@@ -23,7 +23,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
-const DIRECTUS = process.env.DIRECTUS_URL || "https://api.moca.qwellco.de";
+const DIRECTUS = process.env.DIRECTUS_URL || "https://api.museumofcryptoart.com";
 const limitArg = process.argv.indexOf("--limit");
 const LIMIT = limitArg > -1 ? Number(process.argv[limitArg + 1]) : Infinity;
 

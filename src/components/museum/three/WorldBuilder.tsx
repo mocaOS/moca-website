@@ -1468,20 +1468,43 @@ export default function WorldBuilder({ rooms }: { rooms: WorldRoom[] }) {
       const filtered = !!(q.slugs || q.search.trim());
       const pool: NftView[] = [];
       const seen = new Set<number>();
-      const startPage = filtered ? 1 : 1 + Math.floor(Math.random() * 20);
-      for (let i = 0; i < 8 && pool.length < empty.length; i++) {
+      const fetchPage = async (page: number) => {
         const params = new URLSearchParams();
         if (q.slugs) params.set("slugs", q.slugs);
         if (q.search.trim()) params.set("search", q.search.trim());
-        params.set("page", String(startPage + i));
+        params.set("page", String(page));
         const res = await fetch(`/api/museum/artworks?${params.toString()}`);
-        if (!res.ok) break;
-        const data = (await res.json()) as { artworks: NftView[] };
-        if (!data.artworks?.length) break;
-        for (const a of data.artworks) {
+        if (!res.ok) return null;
+        return (await res.json()) as { artworks: NftView[]; total?: number; perPage?: number };
+      };
+      const collect = (artworks: NftView[] | undefined): boolean => {
+        if (!artworks?.length) return false;
+        for (const a of artworks) {
           if (!seen.has(a.id) && !hung.has(a.id)) {
             seen.add(a.id);
             pool.push(a);
+          }
+        }
+        return true;
+      };
+      if (filtered) {
+        for (let i = 0; i < 8 && pool.length < empty.length; i++) {
+          const data = await fetchPage(1 + i);
+          if (!data || !collect(data.artworks)) break;
+        }
+      } else {
+        // Unfiltered: probe page 1 to learn the real catalogue size, then pick
+        // a random start page within it and wrap around. A blind random start
+        // could overshoot `total` on a small catalogue and return 0 artworks.
+        const first = await fetchPage(1);
+        if (first) {
+          const totalPages = Math.min(500, Math.max(1, Math.ceil((first.total || 0) / (first.perPage || 24))));
+          const startPage = 1 + Math.floor(Math.random() * totalPages);
+          const pageCount = Math.min(8, totalPages);
+          for (let i = 0; i < pageCount && pool.length < empty.length; i++) {
+            const page = ((startPage - 1 + i) % totalPages) + 1;
+            const data = page === 1 ? first : await fetchPage(page);
+            if (!data || !collect(data.artworks)) break;
           }
         }
       }

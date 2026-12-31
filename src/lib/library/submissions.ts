@@ -11,13 +11,9 @@ import {
 } from "@directus/sdk";
 
 /**
- * The community-submission review queue, stored in Directus (`library_submissions`).
- *
- * The museum app is otherwise DB-less, but the monorepo's Directus is the shared
- * datastore — so the queue (file + submitter + review status) lives there. This
- * module is the museum app's only writer: it uses a single scoped static token
- * (`DIRECTUS_SUBMISSIONS_TOKEN`); *who* may submit vs. approve is enforced by the
- * API routes via the SIWE session, not by Directus RBAC.
+ * The MOCA API stores the community review queue (`library_submissions`) and
+ * private attachments. Keep the compatible SDK and service token server-side.
+ * Website routes enforce submitter and reviewer permissions via SIWE.
  */
 
 export type SubmissionStatus = "pending" | "approved" | "rejected";
@@ -32,7 +28,7 @@ export interface LibrarySubmission {
   /** "document" (file upload) or "url" (website crawled into Cortex). */
   submission_type?: SubmissionType;
   title?: string | null;
-  /** Directus file id (uuid). Null for URL submissions. */
+  /** Opaque file id. Null for URL submissions. */
   file?: string | null;
   filename?: string | null;
   file_type?: string | null;
@@ -59,7 +55,7 @@ interface Schema {
 }
 
 function directusUrl(): string {
-  return (process.env.DIRECTUS_URL || "").replace(/\/$/, "");
+  return (process.env.DIRECTUS_URL || "https://api.museumofcryptoart.com").replace(/\/$/, "");
 }
 
 function submissionsToken(): string {
@@ -99,7 +95,7 @@ const LIST_FIELDS = [
   "reviewed_at",
 ] as const;
 
-/** Upload a file to Directus, returning its file id. */
+/** Upload a private file and return its id. */
 export async function uploadSubmissionFile(
   file: File,
   title: string,
@@ -109,7 +105,7 @@ export async function uploadSubmissionFile(
   form.append("file", file, file.name);
   const created = await client().request(uploadFiles(form));
   const id = (created as { id?: string })?.id;
-  if (!id) throw new Error("Directus file upload returned no id");
+  if (!id) throw new Error("Submission file upload returned no id");
   return id;
 }
 

@@ -13,7 +13,12 @@
 
 import { type MediaInfo, type NftView, mediaRatio } from "./media";
 
-export const LEGACY_API = "https://api.museumofcryptoart.com";
+export const DEFAULT_MULTIPASS_API = "https://api.museumofcryptoart.com";
+
+/** Legacy Multipass API base — server-side override, canonical fallback. */
+export function getMultipassApiUrl(): string {
+  return (process.env.MULTIPASS_API_URL || DEFAULT_MULTIPASS_API).replace(/\/+$/, "");
+}
 
 /**
  * Legacy item ids share a numeric space with Directus NFT ids. The builder
@@ -92,7 +97,7 @@ function toTab(kind: MultipassTab["kind"], c: LegacyCuration): MultipassTab {
 
 /** Fetch a member's curated tabs from the legacy Strapi backend. */
 export async function fetchMultipassProfile(address: string): Promise<MultipassProfile | null> {
-  const res = await fetch(`${LEGACY_API}/users/${address.toLowerCase()}`, {
+  const res = await fetch(`${getMultipassApiUrl()}/users/${address.toLowerCase()}`, {
     headers: { Accept: "application/json" },
     signal: AbortSignal.timeout(15_000),
   });
@@ -173,7 +178,7 @@ export async function fetchMultipassItems(ids: number[]): Promise<NftView[]> {
   const params = new URLSearchParams();
   for (const id of ids) params.append("id_in", String(id));
   params.set("_limit", String(ids.length));
-  const res = await fetch(`${LEGACY_API}/items?${params.toString()}`, {
+  const res = await fetch(`${getMultipassApiUrl()}/items?${params.toString()}`, {
     headers: { Accept: "application/json" },
     signal: AbortSignal.timeout(20_000),
   });

@@ -2,7 +2,7 @@
 
 import { type ReactNode, useEffect, useState } from "react";
 import type { HyperfyExhibition } from "./hyperfy-export";
-import { buildGuideHyp, downloadGuideHyp } from "@/lib/museum/hyperfy/guide-hyp";
+import { DEFAULT_GUIDE_API, buildGuideHyp, downloadGuideHyp } from "@/lib/museum/hyperfy/guide-hyp";
 import { type GuideOptions, spawnGuide } from "@/lib/museum/hyperfy/spawn";
 
 /**
@@ -55,7 +55,7 @@ interface GuideConfig {
   soulName: string;
   guideName: string;
   avatarId: string;
-  /** MOCA API override — empty = the public api.moca.qwellco.de. */
+  /** MOCA API override — empty = the default museum API. */
   apiUrl: string;
 }
 
@@ -817,7 +817,7 @@ export default function GuideDialog({
               <input
                 value={config.apiUrl}
                 onChange={e => set({ apiUrl: e.target.value })}
-                placeholder="Museum API (default api.moca.qwellco.de)"
+                placeholder={`Museum API (default ${DEFAULT_GUIDE_API})`}
                 className={`
                   h-8 w-full rounded-[var(--radius)] border bg-transparent px-3
                   font-mono text-[12.5px] outline-none

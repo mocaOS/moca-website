@@ -15,8 +15,10 @@ COPY . .
 # (branding, Cortex config) is read at runtime from the container environment.
 ARG NEXT_PUBLIC_SITE_URL=https://museumofcryptoart.com
 ARG NEXT_PUBLIC_REOWN_PROJECT_ID=
+ARG NEXT_PUBLIC_GUIDE_API_URL=
 ENV NEXT_PUBLIC_SITE_URL=$NEXT_PUBLIC_SITE_URL
 ENV NEXT_PUBLIC_REOWN_PROJECT_ID=$NEXT_PUBLIC_REOWN_PROJECT_ID
+ENV NEXT_PUBLIC_GUIDE_API_URL=$NEXT_PUBLIC_GUIDE_API_URL
 RUN npm run build
 
 # --- Stage 3: Production runner ---

@@ -1,5 +1,6 @@
 import { buildGuideSpatialMap, generateGuideScript } from "./guide-script";
-import { randomUuid } from "./hash";
+import { DEFAULT_GUIDE_API } from "./guide-api";
+import { randomUuid, sha256Hex } from "./hash";
 import { buildHyp, hypAssetUrl } from "./hyp";
 import type { HyperfyExhibition } from "@/components/museum/three/hyperfy-export";
 
@@ -18,7 +19,7 @@ import type { HyperfyExhibition } from "@/components/museum/three/hyperfy-export
  * CLI twin: apps/hyperfy/build-guide-app.mjs.
  */
 
-export const DEFAULT_GUIDE_API = "https://api.moca.qwellco.de";
+export { DEFAULT_GUIDE_API };
 
 export interface GuideRegistration {
   /** The id the guide app will ask /v1/guide/ask about. */
@@ -29,11 +30,24 @@ export interface GuideRegistration {
   counts: { rooms: number; artworks: number };
 }
 
+const MAX_GUIDE_ID_LENGTH = 64;
+const GUIDE_ID_HASH_LENGTH = 12;
+
+/** Normalize to the API's 64-char, URL-safe exhibition id format. */
+function safeGuideId(raw: string): string {
+  const id = raw
+    .replace(/[^\w.:-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, MAX_GUIDE_ID_LENGTH)
+    .replace(/-+$/, "");
+  return id || "exhibition";
+}
+
 /** Stable, URL-safe exhibition id — same fallback rule as the spawners. */
 export function guideExhibitionId(exhibition: HyperfyExhibition): string {
-  return (
+  return safeGuideId(
     exhibition.id
-    || (exhibition.name || "exhibition").replace(/[^\w.:-]+/g, "-").toLowerCase()
+    || (exhibition.name || "exhibition").replace(/[^\w.:-]+/g, "-").toLowerCase(),
   );
 }
 
@@ -59,37 +73,57 @@ export async function registerGuideExhibition(
     counts: { rooms: exhibition.placements.length, artworks: 0 },
   };
   try {
-    const res = await fetch(`${apiUrl.replace(/\/+$/, "")}/v1/guide/exhibitions`, {
+    const endpoint = `${apiUrl.replace(/\/+$/, "")}/v1/guide/exhibitions`;
+    const payload = {
+      format: "moca-exhibition@1",
+      id,
+      name: exhibition.name,
+      generator: exhibition.generator,
+      placements: exhibition.placements.map(p => ({
+        uid: p.uid,
+        room: { id: p.room.id, title: p.room.title },
+        // World footprint: center (the tile the room is recentered onto) +
+        // half-extents + rotation, so the API resolves room membership as a
+        // point-in-rotated-rectangle (covers the corners; the legacy `r` radius
+        // is kept for the nearest-room fallback / older API builds).
+        location: {
+          x: k * p.position[0],
+          z: k * p.position[2],
+          r: (tileMeters * (Number(p.scale) || 1)) / 2,
+          hx: (tileMeters * (Number(p.scale) || 1)) / 2,
+          hz: (tileMeters * (Number(p.scale) || 1)) / 2,
+          rot: p.rotationY || 0,
+        },
+        artworks: p.artworks.map(a => ({ id: a.id, name: a.name, artist: a.artist })),
+      })),
+    };
+    const post = (body: string) => fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        format: "moca-exhibition@1",
-        id,
-        name: exhibition.name,
-        generator: exhibition.generator,
-        placements: exhibition.placements.map(p => ({
-          uid: p.uid,
-          room: { id: p.room.id, title: p.room.title },
-          // World footprint: center (the tile the room is recentered onto) +
-          // half-extents + rotation, so the API resolves room membership as a
-          // point-in-rotated-rectangle (covers the corners; the legacy `r` radius
-          // is kept for the nearest-room fallback / older API builds).
-          location: {
-            x: k * p.position[0],
-            z: k * p.position[2],
-            r: (tileMeters * (Number(p.scale) || 1)) / 2,
-            hx: (tileMeters * (Number(p.scale) || 1)) / 2,
-            hz: (tileMeters * (Number(p.scale) || 1)) / 2,
-            rot: p.rotationY || 0,
-          },
-          artworks: p.artworks.map(a => ({ id: a.id, name: a.name, artist: a.artist })),
-        })),
-      }),
+      body,
     });
+    const body = JSON.stringify(payload);
+    let res = await post(body);
+    let registrationId = id;
+
+    // Anonymous overwrites are rejected (409). Retry once with a stable
+    // content-derived id so changed content is registered, not silently mapped
+    // back to the old registration.
+    if (res.status === 409) {
+      const digest = await sha256Hex(new TextEncoder().encode(body));
+      const suffix = digest.slice(0, GUIDE_ID_HASH_LENGTH);
+      const base = safeGuideId(
+        id.slice(0, MAX_GUIDE_ID_LENGTH - GUIDE_ID_HASH_LENGTH - 1),
+      );
+      registrationId = `${base}-${suffix}`;
+      fallback.id = registrationId;
+      res = await post(JSON.stringify({ ...payload, id: registrationId }));
+    }
+
     if (!res.ok) return fallback;
     const { data } = await res.json();
     return {
-      id,
+      id: registrationId,
       registered: true,
       suggestions: data?.suggestions || [],
       counts: {

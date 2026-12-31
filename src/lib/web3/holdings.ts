@@ -171,7 +171,7 @@ async function fetchDecc0sFromCodex(owner: string): Promise<NftItem[]> {
 // --- MOCA ROOMs enrichment (public Directus, no API key) ------------------
 
 const DIRECTUS_URL = (
-  process.env.DIRECTUS_URL || "https://api.moca.qwellco.de"
+  process.env.DIRECTUS_URL || "https://api.museumofcryptoart.com"
 ).replace(/\/$/, "");
 
 interface RoomRow {

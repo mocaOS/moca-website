@@ -37,6 +37,8 @@
  * by spawn-exhibition.mjs.
  */
 
+import { DEFAULT_GUIDE_API } from "./guide-api";
+
 /** JSON.stringify safe to embed in a generated script. */
 function inline(value: unknown): string {
   return JSON.stringify(value).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
@@ -128,7 +130,7 @@ export interface GuideScriptOptions {
   exhibitionId: string;
   /** Display title, e.g. "Echoes of the Mind". */
   exhibitionName: string;
-  /** MOCA API base (default https://api.moca.qwellco.de). */
+  /** MOCA API base (default https://api.museumofcryptoart.com, or NEXT_PUBLIC_GUIDE_API_URL). */
   apiUrl?: string;
   /** The guide's display name (default "Oblak"). */
   guideName?: string;
@@ -169,7 +171,7 @@ export interface GuideScriptOptions {
 export function generateGuideScript({
   exhibitionId,
   exhibitionName,
-  apiUrl = "https://api.moca.qwellco.de",
+  apiUrl = DEFAULT_GUIDE_API,
   guideName = "Oblak",
   decc0Id = 2875,
   customSoul = "",
@@ -512,6 +514,7 @@ if (world.isServer) {
     let sources = []
     let audioUrl = null
     let audioUrls = null
+    let audioChunks = null
     let mode = null
     let consulting = false
     try {
@@ -581,6 +584,7 @@ if (world.isServer) {
           if (Array.isArray(d.sources)) sources = d.sources
           if (typeof d.audioUrl === 'string') audioUrl = d.audioUrl
           if (Array.isArray(d.audioUrls) && d.audioUrls.length) audioUrls = d.audioUrls
+          if (Array.isArray(d.audioChunks) && d.audioChunks.length) audioChunks = d.audioChunks
           if (typeof d.mode === 'string') mode = d.mode
           consulting = d.consulting === true
         }
@@ -602,6 +606,7 @@ if (world.isServer) {
       sources,
       audioUrl,
       audioUrls,
+      audioChunks,
       // The answer is just a holding line — the real, Library-sourced answer is
       // being looked up and arrives as a follow-up. The client shows a
       // "consulting the museum library" state until then.

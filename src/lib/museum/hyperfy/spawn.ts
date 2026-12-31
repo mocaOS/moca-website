@@ -71,7 +71,7 @@ export interface GuideOptions {
   soulName?: string;
   /** A Soulweaver soul coordinate, resolved by the API at answer time. */
   soulRef?: { chainId: number; address: string; tokenId: string } | null;
-  /** MOCA API base the guide asks for answers (default api.moca.qwellco.de). */
+  /** MOCA API base the guide asks for answers (default api.museumofcryptoart.com). */
   apiUrl?: string;
   /** Speak answers aloud in-world via Venice TTS (default true). */
   speak?: boolean;

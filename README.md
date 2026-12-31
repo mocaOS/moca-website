@@ -37,7 +37,7 @@ Our mission, put simply: Provide a fully-deployable museum codebase where any en
 
 ## What the museum offers
 
-1. **Art Collections** — The permanent collections, served live from MOCA's CMS backend and rendered server-side: masonry browsing, search and filtering, lightboxes, and curatorial essays. Point the app at your own backend and it displays *your* configured art — metadata and media alike (images, video, 3D).
+1. **Art Collections** — The permanent collections, served live from MOCA's API backend and rendered server-side: masonry browsing, search and filtering, lightboxes, and curatorial essays. Point the app at your own backend and it displays *your* configured art — metadata and media alike (images, video, 3D).
 
 2. **The Library** — A public, AI-powered knowledge engine for crypto art, the collection, and Web3 culture — streaming answers with source citations, an entity/relationship knowledge graph, and a Deep Research mode. The Library is powered by **[Cortex](https://cortex.eco)**, our agentic RAG platform: documents are ingested into Cortex, which builds knowledge graphs for high-end retrieval and exposes a streaming chat API. Cortex runs as its own service ([code: `mocaOS/cortex-app`](https://github.com/mocaOS/cortex-app) · [docs: docs.cortex.eco](https://docs.cortex.eco)); this app talks to it server-side and never exposes keys to the browser. The community feeds it: web3 visitors submit documents and websites, admins review, and approved knowledge flows into the Library's **Collective** collection.
 
@@ -60,7 +60,7 @@ Built with **Next.js 16** (App Router, standalone output), **React 19**, **Tailw
 - **Dev / container port:** `3331`
 - **Canonical site URL:** `https://museumofcryptoart.com`
 - **Library backend:** [Cortex](https://cortex.eco) — agentic RAG (knowledge graph + streaming chat), reached only server-side through this app's proxy. See [docs.cortex.eco](https://docs.cortex.eco).
-- **CMS:** Directus (collections, NFTs, rooms) — read live, server-side.
+- **Catalogue:** [MOCA API](https://github.com/mocaOS/moca-api) (Directus-compatible; collections, NFTs, rooms) — read server-side.
 
 ## What's inside
 
@@ -124,11 +124,13 @@ All secrets are **server-only, read at runtime**; only `NEXT_PUBLIC_*` values ar
 | `CORTEX_API_URL` / `CORTEX_API_KEY` | Cortex backend + single read-only key for the public Library. Unset → Library disabled, site still runs. |
 | `CORTEX_MANAGEMENT_API_KEY` | Write-capable (`cortex_rw_`) key used **only** to ingest approved community submissions. |
 | `CORTEX_ADMIN_API_KEY` | Admin-tier key that mints/revokes per-holder read-only Library API keys. |
-| `DIRECTUS_URL` | Directus CMS (collections, NFTs, rooms). |
-| `DIRECTUS_SUBMISSIONS_TOKEN` | Static token scoped to the `library_submissions` collection — the app's only Directus writer. |
+| `DIRECTUS_URL` | MOCA API (Directus-compatible) for collections, NFTs, rooms. Defaults to `https://api.museumofcryptoart.com`. |
+| `DIRECTUS_SUBMISSIONS_TOKEN` | Static service bearer token for the `library_submissions` review queue — server-only, the app's only writer. |
+| `MULTIPASS_API_URL` | Optional server-side legacy Multipass importer base. Defaults to `https://api.museumofcryptoart.com`. |
 | `IPFS_GATEWAY` / `IPFS_FALLBACK_GATEWAY` | Media gateways for `ipfs://` URIs. |
 | `NEXT_PUBLIC_SITE_URL` | Canonical base URL for SEO/OG. **Build-time inlined.** |
 | `NEXT_PUBLIC_REOWN_PROJECT_ID` | Reown AppKit project id (wallet connect modal). Public value. |
+| `NEXT_PUBLIC_GUIDE_API_URL` | Optional build-time default API base for the browser Hyperfy museum guide (custom servers). Defaults to `https://api.museumofcryptoart.com`. **Build-time inlined.** |
 | `SESSION_SECRET` | HMAC secret for the SIWE session cookie (`openssl rand -hex 32`). Unset → sign-in disabled. |
 | `LIBRARY_ADMIN_ADDRESSES` | Comma-separated ETH addresses allowed to review/approve submissions. |
 | `MORALIS_API_KEY` | Lists NFT holdings (Art DeCC0s + MOCA ROOMs) in the account view. |
@@ -154,6 +156,8 @@ docker build -t moca-museum .
 docker run -p 3331:3331 --env-file .env moca-museum
 ```
 
+`NEXT_PUBLIC_*` values are build args (e.g. `--build-arg NEXT_PUBLIC_GUIDE_API_URL=…`); runtime settings like `DIRECTUS_URL` and `MULTIPASS_API_URL` come from the container environment.
+
 ### docker-compose / Coolify / Dokploy
 
 `docker-compose.yml` is the deployment target for managed platforms:
@@ -169,9 +173,10 @@ docker compose up -d --build
 
 ## Content management
 
-- **Collections, NFTs, rooms** are live from **Directus** — edit in the CMS, changes appear immediately.
+- **Collections, NFTs, rooms** come from the [MOCA API](https://github.com/mocaOS/moca-api). After replacing the catalogue and restarting the API, allow an hour for the website cache to refresh or start a fresh website container.
 - **Writings, Timeline, Incubator** are static JSON under `src/content/` — edit and redeploy.
 - **Community submissions**: web3 users submit documents/URLs for the Library; whitelisted admins approve them at `/library/review`, which ingests them into the Cortex "Collective" collection.
+- **Offline MOCA ROOMs syncing, GLB slot optimization, slot baking, and artwork still caching** live in the [`moca-api`](https://github.com/mocaOS/moca-api) repository (`scripts/sync-rooms.ts` and `tools/`).
 
 ## Project structure
 
@@ -212,6 +217,7 @@ scripts/                        # one-off utilities (room optimization, scrapers
 - **`openseauserdata.com` is shut down.** Affected artworks are revived via the media transform proxy; the raw URL is the fallback.
 - **3D is client-only.** The R3F viewer/world builder are dynamically imported with `ssr: false`.
 - **Hyperfy spawning** targets self-hosted [Hyperfy](https://github.com/hyperfy-xyz/hyperfy) v2 worlds (pinned wire protocol v0.16.0) — a world URL + admin key is all it takes.
+- **Museum guide on the MOCA API is a full hybrid experience.** `moca-api` supports the complete Hyperfy museum guide — Venice TTS voice, Art DeCC0 & Soulweaver personas, and Cortex Library lookup with proactive follow-ups — when configured via its environment variables. When those optional keys are unset, it gracefully falls back to text-only exhibition answers. For a custom guide server, point the guide at it via `NEXT_PUBLIC_GUIDE_API_URL` (build time) or the guide's API override field.
 
 ## Tech stack
 

@@ -12,8 +12,8 @@ const querySchema = z.object({
 /**
  * Multipass importer: resolve a wallet's legacy MOCA curations (repertoires +
  * exhibitions) into a list of tabs the builder can browse and hang from. Reads
- * the public legacy Strapi backend server-side; the host is hardcoded (no SSRF
- * surface).
+ * the public legacy Strapi backend server-side; the host comes from
+ * MULTIPASS_API_URL or the canonical MOCA API default (no SSRF surface).
  */
 export async function GET(req: NextRequest) {
   const parsed = querySchema.safeParse(Object.fromEntries(req.nextUrl.searchParams));

@@ -329,7 +329,7 @@ export function artworkVideoUrl(view: NftView, size = 1024): string {
 
 /** Directus asset base URL for a cached still (`nfts.image_file`). */
 function directusAssetUrl(fileId: string): string {
-  const base = process.env.DIRECTUS_URL || "https://api.moca.qwellco.de";
+  const base = process.env.DIRECTUS_URL || "https://api.museumofcryptoart.com";
   return `${base}/assets/${fileId}`;
 }
 

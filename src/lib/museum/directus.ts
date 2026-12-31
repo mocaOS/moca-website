@@ -84,7 +84,7 @@ interface Schema {
 }
 
 function getDirectusUrl(): string {
-  return process.env.DIRECTUS_URL || "https://api.moca.qwellco.de";
+  return process.env.DIRECTUS_URL || "https://api.museumofcryptoart.com";
 }
 
 // The CMS is an external dependency and can be unreachable (outage / network
